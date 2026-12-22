@@ -10,19 +10,21 @@ from contextvars import ContextVar
 
 # ---- Telethon فقط ----
 from telethon import TelegramClient, events, Button, utils as tl_utils
+import telethon.errors as tl_errors
 from telethon.tl.functions.channels import CreateChannelRequest, InviteToChannelRequest
 from telethon.tl.functions.messages import ExportChatInviteRequest, CheckChatInviteRequest
 from telethon.errors import (
     SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError, FloodWaitError, 
     ApiIdInvalidError, ChatWriteForbiddenError, PeerIdInvalidError, ChannelPrivateError,
-    QueryIdInvalidError
+    QueryIdInvalidError, PeerFloodError, SlowModeWaitError, UserBannedInChannelError,
+    RPCError
 )
 from telethon.network import ConnectionTcpObfuscated
 
 logging.getLogger("telethon").setLevel(logging.ERROR)
 
 # ✅ بيانات API الجديدة
-BOT_TOKEN = "8754968873:AAGqmr7_a1RB4fW3uij1Sm91z1kdAbvgymM"
+BOT_TOKEN = "9067615868:AAFXrhfo94cuRJPhdNIpWO1cR9idhyFQqKs"
 API_ID = 34001399
 API_HASH = "4c0b01550fcbe8a6c8ef766408c990be"
 
@@ -31,6 +33,13 @@ DEVICE_MODEL = "Samsung SM-G998B"
 SYSTEM_VERSION = "SDK 33"
 
 SUDO_ID = 1920665874
+
+# أخطاء تعني أن الجلسة انتهت نهائياً
+FATAL_SESSION_ERRORS = tuple(
+    getattr(tl_errors, name)
+    for name in ["UserDeactivatedError", "UserDeactivatedBanError", "AuthKeyUnregisteredError", "SessionRevokedError"]
+    if hasattr(tl_errors, name)
+)
 
 # ✅ مسار ثابت لمجلد الكود (يحل مشكلة اختفاء الجلسة بعد إعادة التشغيل)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -80,6 +89,17 @@ def set_user_colors_enabled(chat_id, enabled):
     users_colors = settings.setdefault(COLORS_USERS_KEY, {})
     users_colors[str(chat_id)] = bool(enabled)
     save_db(settings, SETTINGS_FILE)
+
+def is_publishing(chat_id):
+    try:
+        return bool(load_db(SETTINGS_FILE).get(str(chat_id), {}).get("publishing", False))
+    except Exception:
+        return False
+
+def set_publishing(chat_id, active):
+    sdb = load_db(SETTINGS_FILE)
+    sdb.setdefault(str(chat_id), {})["publishing"] = bool(active)
+    save_db(sdb, SETTINGS_FILE)
 
 db_cache = None
 supers_cache = None
@@ -138,12 +158,17 @@ publishing_tasks = {}
 active_user_clients = {}
 warmed_clients = set()
 
+# ✅ متغيرات المرونة والاستمرار التلقائي
+account_cooldowns = {}      # session_path -> timestamp
+peer_flood_counts = {}      # session_path -> count
+cooldown_notified = {}      # (chat_id, session_path) -> timestamp
+
 def get_user_timer(chat_id):
     settings = load_db(SETTINGS_FILE)
-    return settings.get(chat_id, {}).get("timer", "10 ثوان")
+    return settings.get(str(chat_id), {}).get("timer", "10 ثوان")
 
 def get_anti_ban(chat_id):
-    return load_db(SETTINGS_FILE).get(chat_id, {}).get("anti_ban", False)
+    return load_db(SETTINGS_FILE).get(str(chat_id), {}).get("anti_ban", False)
 
 def parse_timer_seconds(timer_str):
     timer_str = str(timer_str).strip().lower()
@@ -308,12 +333,17 @@ async def start_user_client_listener(chat_id, session_file, username):
         active_user_clients[chat_id] = {}
         
     existing = active_user_clients[chat_id].get(session_path)
-    if existing and existing.is_connected():
-        return existing
-    
     if existing:
-        try: await existing.disconnect()
-        except Exception: pass
+        try:
+            if existing.is_connected():
+                return existing
+            await existing.connect()
+            if await existing.is_user_authorized():
+                return existing
+        except Exception:
+            try: await existing.disconnect()
+            except Exception: pass
+        active_user_clients[chat_id].pop(session_path, None)
 
     client_user = TelegramClient(
         session_path, API_ID, API_HASH,
@@ -327,7 +357,6 @@ async def start_user_client_listener(chat_id, session_file, username):
             await client_user.disconnect()
             return None
     except Exception:
-        # ✅ اتصال احتياطي إذا فشل Obfuscated
         try:
             client_user = TelegramClient(
                 session_path, API_ID, API_HASH,
@@ -434,8 +463,15 @@ async def _ensure_user_client(chat_id, acc):
         active_user_clients[chat_id] = {}
 
     existing = active_user_clients[chat_id].get(session_path)
-    if existing and existing.is_connected():
-        return existing
+    if existing:
+        try:
+            if existing.is_connected():
+                return existing
+            await existing.connect()
+            if await existing.is_user_authorized():
+                return existing
+        except Exception:
+            pass
     
     return await start_user_client_listener(chat_id, session_path, username)
 
@@ -520,7 +556,6 @@ async def resolve_entity_for_client(client, target):
     ident = str(target.get("identifier") if isinstance(target, dict) else target).strip()
     link = target.get("link") if isinstance(target, dict) else None
 
-    # 1) محاولة مباشرة
     candidates = []
     if ident.startswith("@"):
         candidates.append(ident)
@@ -542,7 +577,6 @@ async def resolve_entity_for_client(client, target):
         except Exception:
             continue
 
-    # 2) رابط دعوة (+hash / joinchat)
     if link and ("t.me/+" in link or "joinchat" in link):
         try:
             invite_hash = link.rstrip("/").split("/")[-1]
@@ -552,7 +586,6 @@ async def resolve_entity_for_client(client, target):
         except Exception:
             pass
 
-    # 3) البحث في الدردشات المحملة
     try:
         target_pid = ident
         if link and "/c/" in link:
@@ -571,8 +604,20 @@ async def resolve_entity_for_client(client, target):
 
     raise ValueError(f"تعذر العثور على الكروب: {ident}")
 
-# =============== حلقة النشر ===============
+# =============== حلقة النشر المستمرة (تعود تلقائياً بعد القيود) ===============
+async def _notify_cooldown(chat_id, session_path, msg, min_minutes=1):
+    now = time.time()
+    key = (str(chat_id), session_path)
+    if now - cooldown_notified.get(key, 0) < 300:
+        return
+    cooldown_notified[key] = now
+    try:
+        await bot.send_message(int(chat_id), f"⏳ {msg}\n\n✅ البوت مستمر تلقائياً وسيعود للنشر أول ما ينتهي القيد بدون تدخل منك.")
+    except Exception:
+        pass
+
 async def publishing_loop(chat_id):
+    chat_id = str(chat_id)
     print(f"[{chat_id}] 🚀 بدأ النشر التلقائي...")
     last_notified = 0
 
@@ -590,26 +635,47 @@ async def publishing_loop(chat_id):
             active_msgs = [m for m in active_msgs if m.strip()]
 
             if not user_supers or not active_msgs or not user_accs:
-                print(f"[{chat_id}] ⚠️ توقف النشر: (حسابات: {len(user_accs)}, سوبرات: {len(user_supers)}, رسائل: {len(active_msgs)})")
+                print(f"[{chat_id}] ⚠️ لا توجد بيانات كافية للنشر.")
+                set_publishing(chat_id, False)
                 break
 
             anti_ban = get_anti_ban(chat_id)
             sent_round = 0
             errors_round = []
+            min_cooldown_remaining = None
+            skipped_all_cooldown = True
+            now = time.time()
 
             for acc in user_accs:
                 acc_name = acc.get("username", "حساب")
-                pub_client = await _ensure_user_client(chat_id, acc)
-                
-                if not pub_client:
-                    errors_round.append(f"الحساب ({acc_name}) غير متصل أو الجلسة منتهية")
-                    print(f"[{chat_id}] ❌ تعذر الاتصال بـ {acc_name}")
+                sf_path = _session_path(acc.get("session_file"))
+                if not sf_path:
                     continue
 
-                sf_path = _session_path(acc.get("session_file"))
+                cd_until = account_cooldowns.get(sf_path, 0)
+                if now < cd_until:
+                    remain = cd_until - now
+                    if min_cooldown_remaining is None or remain < min_cooldown_remaining:
+                        min_cooldown_remaining = remain
+                    print(f"[{chat_id}] ⏳ الحساب ({acc_name}) في فترة راحة تلقائية، متبقي {int(remain)} ثانية")
+                    continue
+
+                skipped_all_cooldown = False
+
+                pub_client = await _ensure_user_client(chat_id, acc)
+                if not pub_client:
+                    pub_client = await start_user_client_listener(chat_id, sf_path, acc_name)
+                
+                if not pub_client:
+                    account_cooldowns[sf_path] = time.time() + 45
+                    errors_round.append(f"الحساب ({acc_name}) غير متصل أو الجلسة منتهية")
+                    print(f"[{chat_id}] ❌ تعذر الاتصال بـ {acc_name} (محاولة تلقائية بعد 45 ث)")
+                    continue
+
                 await ensure_warmed(pub_client, sf_path)
 
                 print(f"[{chat_id}] 🔄 بدء النشر من الحساب: {acc_name}")
+                account_stopped = False
                 for target in user_supers:
                     identifier = target.get("identifier") if isinstance(target, dict) else str(target)
                     msg_to_send = random.choice(active_msgs)
@@ -618,53 +684,108 @@ async def publishing_loop(chat_id):
                         entity = await resolve_entity_for_client(pub_client, target)
                         await pub_client.send_message(entity, msg_to_send)
                         sent_round += 1
+                        peer_flood_counts.pop(sf_path, None)
                         print(f"[{chat_id}] ✅ ({acc_name}) نشر في: {identifier}")
                     except FloodWaitError as e:
-                        msg_err = f"حظر مؤقت {e.seconds} ثانية"
-                        errors_round.append(msg_err)
-                        print(f"[{chat_id}] ⚠️ ({acc_name}) {msg_err}.")
-                        await asyncio.sleep(e.seconds)
+                        wait_s = e.seconds + random.randint(2, 6)
+                        account_cooldowns[sf_path] = time.time() + wait_s
+                        errors_round.append(f"حظر مؤقت FloodWait ({wait_s} ثانية)")
+                        print(f"[{chat_id}] ⚠️ ({acc_name}) حظر مؤقت {wait_s} ثانية، سيعود تلقائياً.")
+                        await _notify_cooldown(chat_id, sf_path, f"الحساب ({acc_name}) عليه انتظار مؤقت FloodWait لمدة {wait_s} ثانية.")
+                        account_stopped = True
+                        break
+                    except SlowModeWaitError as e:
+                        wait_s = e.seconds + random.randint(1, 3)
+                        errors_round.append(f"وضع بطيء في {identifier} ({wait_s} ثانية)")
+                        print(f"[{chat_id}] ⏳ ({acc_name}) SlowMode {wait_s} ثانية في {identifier}")
+                        await asyncio.sleep(wait_s)
+                    except PeerFloodError:
+                        cnt = peer_flood_counts.get(sf_path, 0) + 1
+                        peer_flood_counts[sf_path] = cnt
+                        wait_s = min(300 * cnt, 1800) + random.randint(10, 60)
+                        account_cooldowns[sf_path] = time.time() + wait_s
+                        mins = max(1, wait_s // 60)
+                        errors_round.append(f"حظر إرسال مؤقت PeerFlood ({mins} دقيقة)")
+                        print(f"[{chat_id}] 🚫 ({acc_name}) PeerFlood! راحة تلقائية {mins} دقيقة ثم يكمل.")
+                        await _notify_cooldown(chat_id, sf_path, f"الحساب ({acc_name}) تعرض لحظر إرسال مؤقت (PeerFlood).\nسيتم إيقافه مؤقتاً {mins} دقيقة ثم يكمل النشر تلقائياً.")
+                        account_stopped = True
+                        break
                     except ChatWriteForbiddenError:
-                        msg_err = f"لا توجد صلاحية كتابة في: {identifier}"
-                        errors_round.append(msg_err)
-                        print(f"[{chat_id}] ❌ ({acc_name}) {msg_err}")
+                        errors_round.append(f"لا توجد صلاحية كتابة في {identifier}")
+                        print(f"[{chat_id}] ❌ ({acc_name}) لا يملك صلاحية الكتابة في {identifier}")
+                    except UserBannedInChannelError:
+                        errors_round.append(f"الحساب محظور من {identifier}")
+                        print(f"[{chat_id}] ❌ ({acc_name}) محظور من {identifier}")
+                    except FATAL_SESSION_ERRORS as e:
+                        account_cooldowns[sf_path] = time.time() + 3600
+                        errors_round.append(f"جلسة الحساب ({acc_name}) منتهية")
+                        print(f"[{chat_id}] ❌ ({acc_name}) الجلسة منتهية أو الحساب محظور: {e}")
+                        account_stopped = True
+                        break
+                    except RPCError as e:
+                        err_s = str(e)
+                        if "FLOOD" in err_s.upper() or "WAIT" in err_s.upper() or "RESTRICTED" in err_s.upper():
+                            nums = re.findall(r'\d+', err_s)
+                            wait_s = int(nums[0]) if nums else 300
+                            wait_s += random.randint(2, 6)
+                            account_cooldowns[sf_path] = time.time() + wait_s
+                            errors_round.append(f"قيد مؤقت ({wait_s} ثانية)")
+                            print(f"[{chat_id}] ⚠️ ({acc_name}) قيد مؤقت: {err_s} -> انتظار {wait_s} ث")
+                            await _notify_cooldown(chat_id, sf_path, f"الحساب ({acc_name}) عليه قيد مؤقت ({wait_s} ثانية).")
+                            account_stopped = True
+                            break
+                        else:
+                            errors_round.append(f"{identifier}: {e}")
+                            print(f"[{chat_id}] ❌ ({acc_name}) فشل في {identifier}: {e}")
                     except Exception as e:
-                        msg_err = f"{identifier}: {e}"
+                        msg_err = str(e)
+                        if "Could not find the input entity" in msg_err or "Cannot find any entity" in msg_err:
+                            msg_err = f"الكروب غير متاح في كاش الحساب ({identifier})"
                         errors_round.append(msg_err)
                         print(f"[{chat_id}] ❌ ({acc_name}) فشل في {identifier}: {e}")
                     
+                    if account_stopped:
+                        break
+
                     delay = random.uniform(8, 15) if anti_ban else random.uniform(1.5, 3.5)
                     await asyncio.sleep(delay)
 
-                delay_acc = random.uniform(15, 30) if anti_ban else random.uniform(2, 4)
-                await asyncio.sleep(delay_acc)
+                if not account_stopped:
+                    delay_acc = random.uniform(15, 30) if anti_ban else random.uniform(2, 4)
+                    await asyncio.sleep(delay_acc)
 
-            # ✅ إذا لم يتم إرسال أي رسالة، أخبر المستخدم بالسبب
             if sent_round == 0 and errors_round:
                 now = time.time()
-                if now - last_notified > 60:
+                if now - last_notified > 90:
                     last_notified = now
                     reason = errors_round[0]
                     try:
                         await bot.send_message(
                             int(chat_id),
-                            f"⚠️ لم يتم النشر في أي كروب!\nالسبب: {reason}\n\nتأكد أن الحساب عضو بالكروبات وأن الجلسة شغالة."
+                            f"⚠️ لم يتم إرسال رسائل في هذه الجولة.\nالسبب: {reason}\n\n✅ البوت مستمر وسيعيد المحاولة تلقائياً."
                         )
                     except Exception:
                         pass
 
             timer_str = get_user_timer(chat_id)
             wait_time = parse_timer_seconds(timer_str)
-            print(f"[{chat_id}] 💤 اكتملت الجولة. انتظار {wait_time} ثانية.")
-            await asyncio.sleep(wait_time)
+
+            if skipped_all_cooldown and min_cooldown_remaining is not None:
+                sleep_s = min(wait_time, max(5, int(min_cooldown_remaining) + 2))
+                print(f"[{chat_id}] 💤 كل الحسابات في راحة. انتظار {sleep_s} ثانية...")
+                await asyncio.sleep(sleep_s)
+            else:
+                print(f"[{chat_id}] 💤 اكتملت الجولة. انتظار {wait_time} ثانية.")
+                await asyncio.sleep(wait_time)
             
         except asyncio.CancelledError:
-            print(f"[{chat_id}] 🛑 تم إيقاف النشر.")
+            print(f"[{chat_id}] 🛑 تم إيقاف النشر يدوياً.")
+            set_publishing(chat_id, False)
             break
         except Exception as e:
-            print(f"[{chat_id}] ❌ خطأ في الحلقة: {e}")
+            print(f"[{chat_id}] ❌ خطأ غير متوقع في الحلقة: {e}")
             traceback.print_exc()
-            await asyncio.sleep(5)
+            await asyncio.sleep(10)
 
 # =============== الإدارة والاشتراك الإجباري ===============
 def get_admin_settings():
@@ -1005,6 +1126,7 @@ async def callback_handler(event):
         await event.respond("أرسل يوزر أو آيدي 🐥\nللإلغاء /cancel")
 
     elif data == "stop_post":
+        set_publishing(chat_id, False)
         if chat_id in publishing_tasks and not publishing_tasks[chat_id].done():
             publishing_tasks[chat_id].cancel()
             publishing_tasks.pop(chat_id, None)
@@ -1022,10 +1144,12 @@ async def callback_handler(event):
         elif not user_supers or not active_msgs:
             await safe_edit(event, "🥰 لا سوبرات أو رسائل مفعلة.", post_status_keyboard(chat_id, show_stop=False))
         elif chat_id in publishing_tasks and not publishing_tasks[chat_id].done():
+            set_publishing(chat_id, True)
             await safe_edit(event, "النشر يعمل 🚀", post_status_keyboard(chat_id, show_stop=True))
         else:
+            set_publishing(chat_id, True)
             publishing_tasks[chat_id] = asyncio.create_task(publishing_loop(chat_id))
-            await safe_edit(event, "بدأ النشر التلقائي 🚀\n(تابع الكونسول لرؤية التفاصيل)", post_status_keyboard(chat_id, show_stop=True))
+            await safe_edit(event, "بدأ النشر التلقائي 🚀\n✅ البوت سيبقى مستمراً ويعود تلقائياً عند أي قيد.", post_status_keyboard(chat_id, show_stop=True))
 
     elif data in ["post_msg", "back_to_post_msg"]:
         raw_msgs = load_db(MESSAGES_FILE).get(chat_id, [])
@@ -1580,7 +1704,6 @@ async def finalize_login(chat_id, tl_client, event):
         session_file = os.path.basename(session_file)
         session_path = _session_path(session_file)
 
-        # ✅ حفظ الجلسة إجبارياً على القرص قبل الفصل
         try:
             await tl_client.session.save()
         except Exception:
@@ -1603,7 +1726,6 @@ async def finalize_login(chat_id, tl_client, event):
         except Exception: pass
         await asyncio.sleep(0.5)
 
-        # ✅ تشغيل المراقبة باستخدام مسار الجلسة الثابت
         await start_user_client_listener(chat_id, session_path, display_username)
 
         if chat_id in active_user_clients and session_path in active_user_clients[chat_id]:
@@ -1634,6 +1756,42 @@ async def restore_all_saved_clients():
         print(f"restore_all_saved_clients error: {e}")
 
 
+async def resume_publishing_tasks():
+    """✅ استئناف النشر تلقائياً لمن كان ينشر قبل إعادة التشغيل"""
+    try:
+        settings = load_db(SETTINGS_FILE, force=True)
+        db = load_db(DB_FILE, force=True)
+        supers = load_db(SUPERS_FILE, force=True)
+        msgs = load_db(MESSAGES_FILE, force=True)
+        for cid, conf in list(settings.items()):
+            if not isinstance(conf, dict):
+                continue
+            if not conf.get("publishing"):
+                continue
+            if cid.startswith("__") or cid == COLORS_USERS_KEY:
+                continue
+            cid_str = str(cid)
+            if not db.get(cid_str) or not supers.get(cid_str) or not msgs.get(cid_str):
+                set_publishing(cid_str, False)
+                continue
+            if cid_str not in publishing_tasks or publishing_tasks[cid_str].done():
+                print(f"[{cid_str}] 🔁 استئناف النشر تلقائياً بعد إعادة التشغيل")
+                publishing_tasks[cid_str] = asyncio.create_task(publishing_loop(cid_str))
+    except Exception as e:
+        print(f"resume_publishing_tasks error: {e}")
+
+
 async def main():
     print("Starting Bot...")
-    print(f"
+    print(f"✅ API_ID = {API_ID}")
+    print(f"✅ API_HASH = {API_HASH[:8]}...")
+    print(f"✅ APP_VERSION = {APP_VERSION}")
+    await bot.start(bot_token=BOT_TOKEN)
+    print("Bot is Running...")
+    await restore_all_saved_clients()
+    await asyncio.sleep(2)
+    await resume_publishing_tasks()
+    await bot.run_until_disconnected()
+
+if __name__ == "__main__":
+    asyncio.run(main())
