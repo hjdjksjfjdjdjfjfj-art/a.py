@@ -1,15 +1,17 @@
 import os
 import json
 import re
+import time
 import random
 import asyncio
 import logging
+import traceback
 from contextvars import ContextVar
 
 # ---- Telethon فقط ----
 from telethon import TelegramClient, events, Button, utils as tl_utils
 from telethon.tl.functions.channels import CreateChannelRequest, InviteToChannelRequest
-from telethon.tl.functions.messages import ExportChatInviteRequest
+from telethon.tl.functions.messages import ExportChatInviteRequest, CheckChatInviteRequest
 from telethon.errors import (
     SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError, FloodWaitError, 
     ApiIdInvalidError, ChatWriteForbiddenError, PeerIdInvalidError, ChannelPrivateError,
@@ -20,29 +22,44 @@ from telethon.network import ConnectionTcpObfuscated
 logging.getLogger("telethon").setLevel(logging.ERROR)
 
 # ✅ بيانات API الجديدة
-BOT_TOKEN = "9067615868:AAFXrhfo94cuRJPhdNIpWO1cR9idhyFQqKs"
+BOT_TOKEN = "8754968873:AAGqmr7_a1RB4fW3uij1Sm91z1kdAbvgymM"
 API_ID = 34001399
 API_HASH = "4c0b01550fcbe8a6c8ef766408c990be"
 
-# إصدار التطبيق المستخدم لمحاكاة التطبيق الرسمي
 APP_VERSION = "10.14.5"
 DEVICE_MODEL = "Samsung SM-G998B"
 SYSTEM_VERSION = "SDK 33"
 
 SUDO_ID = 1920665874
 
-DB_FILE = "accounts_data.json"
-SUPERS_FILE = "supers_data.json"
-SETTINGS_FILE = "settings_data.json"
-MESSAGES_FILE = "post_messages.json"
-REPLIES_FILE = "replies_data.json"
-STORAGE_FILE = "storage_data.json"
-USERS_FILE = "users_data.json"
+# ✅ مسار ثابت لمجلد الكود (يحل مشكلة اختفاء الجلسة بعد إعادة التشغيل)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+def _full_path(name):
+    if os.path.isabs(name):
+        return name
+    return os.path.join(BASE_DIR, name)
+
+def _session_path(name):
+    if not name:
+        return None
+    base = os.path.basename(str(name))
+    if base.endswith(".session"):
+        base = base[:-8]
+    return os.path.join(BASE_DIR, base)
+
+DB_FILE = _full_path("accounts_data.json")
+SUPERS_FILE = _full_path("supers_data.json")
+SETTINGS_FILE = _full_path("settings_data.json")
+MESSAGES_FILE = _full_path("post_messages.json")
+REPLIES_FILE = _full_path("replies_data.json")
+STORAGE_FILE = _full_path("storage_data.json")
+USERS_FILE = _full_path("users_data.json")
 
 COLORS_USERS_KEY = "__colors_users__"
 CURRENT_UI_USER_ID = ContextVar("current_ui_user_id", default=None)
 
-bot = TelegramClient("main_bot_session", API_ID, API_HASH)
+bot = TelegramClient(_full_path("main_bot_session"), API_ID, API_HASH)
 
 def _get_session_file(chat_id, phone=None):
     if phone:
@@ -118,7 +135,8 @@ user_states = {}
 user_clients = {}
 cached_groups = {}
 publishing_tasks = {}
-active_user_clients = {} 
+active_user_clients = {}
+warmed_clients = set()
 
 def get_user_timer(chat_id):
     settings = load_db(SETTINGS_FILE)
@@ -219,7 +237,6 @@ def no_accounts_keyboard(chat_id):
     return [[make_btn(chat_id, "إضافة حساب 🙋‍♂️", b"add_acc", "danger")], [make_btn(chat_id, "الرئيسية 🐥", b"go_home", "danger")]]
 
 def _build_group_link(identifier, is_private, link=None):
-    """✅ توليد رابط مباشر لفتح الكروب حتى لو كان خاص"""
     if link:
         return link
     ident = str(identifier)
@@ -246,7 +263,6 @@ def build_groups_page(chat_id, page=0):
         is_private = g.get("is_private", False)
         link = _build_group_link(identifier, is_private, g.get("link"))
         
-        # ✅ زر اسم الكروب يفتح الكروب مباشرة
         if link:
             icon = "🔒" if is_private else "🐥"
             group_btn = make_url_btn(chat_id, f"{title} {icon}", link, "primary")
@@ -284,10 +300,14 @@ async def safe_edit(event, text, buttons=None):
 
 # =============== إدارة الحسابات (Telethon) ===============
 async def start_user_client_listener(chat_id, session_file, username):
+    session_path = _session_path(session_file)
+    if not session_path:
+        return None
+
     if chat_id not in active_user_clients:
         active_user_clients[chat_id] = {}
         
-    existing = active_user_clients[chat_id].get(session_file)
+    existing = active_user_clients[chat_id].get(session_path)
     if existing and existing.is_connected():
         return existing
     
@@ -296,7 +316,7 @@ async def start_user_client_listener(chat_id, session_file, username):
         except Exception: pass
 
     client_user = TelegramClient(
-        session_file, API_ID, API_HASH,
+        session_path, API_ID, API_HASH,
         device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION,
         app_version=APP_VERSION, lang_code="ar", system_lang_code="ar-SA",
         connection=ConnectionTcpObfuscated
@@ -307,7 +327,19 @@ async def start_user_client_listener(chat_id, session_file, username):
             await client_user.disconnect()
             return None
     except Exception:
-        return None
+        # ✅ اتصال احتياطي إذا فشل Obfuscated
+        try:
+            client_user = TelegramClient(
+                session_path, API_ID, API_HASH,
+                device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION,
+                app_version=APP_VERSION, lang_code="ar", system_lang_code="ar-SA"
+            )
+            await client_user.connect()
+            if not await client_user.is_user_authorized():
+                await client_user.disconnect()
+                return None
+        except Exception:
+            return None
 
     @client_user.on(events.NewMessage(incoming=True))
     async def incoming_all_handler(event):
@@ -389,22 +421,23 @@ async def start_user_client_listener(chat_id, session_file, username):
         except Exception:
             pass
 
-    active_user_clients[chat_id][session_file] = client_user
+    active_user_clients[chat_id][session_path] = client_user
     return client_user
 
 async def _ensure_user_client(chat_id, acc):
     session_file = acc.get("session_file")
     username = acc.get("username")
     if not session_file: return None
+    session_path = _session_path(session_file)
     
     if chat_id not in active_user_clients:
         active_user_clients[chat_id] = {}
 
-    existing = active_user_clients[chat_id].get(session_file)
+    existing = active_user_clients[chat_id].get(session_path)
     if existing and existing.is_connected():
         return existing
     
-    return await start_user_client_listener(chat_id, session_file, username)
+    return await start_user_client_listener(chat_id, session_path, username)
 
 async def fetch_and_cache_groups(chat_id):
     user_accs = load_db(DB_FILE).get(chat_id, [])
@@ -415,7 +448,7 @@ async def fetch_and_cache_groups(chat_id):
 
     try:
         fetched_groups = []
-        async for dialog in user_client.iter_dialogs(limit=150):
+        async for dialog in user_client.iter_dialogs(limit=None):
             entity = dialog.entity
             try:
                 is_megagroup = bool(getattr(entity, "megagroup", False) or getattr(entity, "gigagroup", False))
@@ -436,13 +469,10 @@ async def fetch_and_cache_groups(chat_id):
                     except Exception:
                         peer_id = entity.id
                     
-                    # ✅ توليد رابط مباشر للكروب الخاص
                     link = None
                     if is_megagroup:
-                        # سوبر كروب/مجموعة خاصة: يفتح مباشرة داخل تليجرام
                         link = f"https://t.me/c/{entity.id}/1"
                     elif is_chat:
-                        # كروب عادي قديم: نحاول جلب رابط دعوة
                         try:
                             inv = await user_client(ExportChatInviteRequest(entity))
                             if inv and getattr(inv, "link", None):
@@ -475,30 +505,109 @@ async def reset_user_session(chat_id):
         user_clients.pop(chat_id, None)
     user_states.pop(chat_id, None)
 
+# =============== حل مشكلة النشر: تسخين الكاش + استخراج الكيان ===============
+async def ensure_warmed(client, session_path):
+    if session_path in warmed_clients:
+        return
+    try:
+        async for _ in client.iter_dialogs(limit=300):
+            pass
+        warmed_clients.add(session_path)
+    except Exception:
+        pass
+
+async def resolve_entity_for_client(client, target):
+    ident = str(target.get("identifier") if isinstance(target, dict) else target).strip()
+    link = target.get("link") if isinstance(target, dict) else None
+
+    # 1) محاولة مباشرة
+    candidates = []
+    if ident.startswith("@"):
+        candidates.append(ident)
+    elif ident.lstrip("-").isdigit():
+        try:
+            candidates.append(int(ident))
+        except Exception:
+            pass
+        candidates.append(ident)
+    else:
+        candidates.append(ident)
+
+    if link:
+        candidates.append(link)
+
+    for cand in candidates:
+        try:
+            return await client.get_entity(cand)
+        except Exception:
+            continue
+
+    # 2) رابط دعوة (+hash / joinchat)
+    if link and ("t.me/+" in link or "joinchat" in link):
+        try:
+            invite_hash = link.rstrip("/").split("/")[-1]
+            inv = await client(CheckChatInviteRequest(invite_hash))
+            if hasattr(inv, "chat") and inv.chat:
+                return inv.chat
+        except Exception:
+            pass
+
+    # 3) البحث في الدردشات المحملة
+    try:
+        target_pid = ident
+        if link and "/c/" in link:
+            ch_id = link.split("/c/")[1].split("/")[0]
+            target_pid = f"-100{ch_id}"
+        async for dialog in client.iter_dialogs(limit=None):
+            ent = dialog.entity
+            try:
+                pid = str(tl_utils.get_peer_id(ent))
+            except Exception:
+                pid = str(getattr(ent, "id", ""))
+            if pid == ident or pid == target_pid:
+                return ent
+    except Exception:
+        pass
+
+    raise ValueError(f"تعذر العثور على الكروب: {ident}")
+
 # =============== حلقة النشر ===============
 async def publishing_loop(chat_id):
     print(f"[{chat_id}] 🚀 بدأ النشر التلقائي...")
+    last_notified = 0
+
     while True:
         try:
             user_supers = load_db(SUPERS_FILE, force=True).get(chat_id, [])
             raw_msgs = load_db(MESSAGES_FILE, force=True).get(chat_id, [])
             user_accs = load_db(DB_FILE, force=True).get(chat_id, [])
             
-            active_msgs = [m.get("text", "") if isinstance(m, dict) else str(m) for m in raw_msgs if (isinstance(m, dict) and m.get("active", True)) or isinstance(m, str)]
+            active_msgs = [
+                (m.get("text", "") if isinstance(m, dict) else str(m))
+                for m in raw_msgs
+                if (isinstance(m, dict) and m.get("active", True)) or isinstance(m, str)
+            ]
+            active_msgs = [m for m in active_msgs if m.strip()]
 
             if not user_supers or not active_msgs or not user_accs:
                 print(f"[{chat_id}] ⚠️ توقف النشر: (حسابات: {len(user_accs)}, سوبرات: {len(user_supers)}, رسائل: {len(active_msgs)})")
                 break
 
             anti_ban = get_anti_ban(chat_id)
+            sent_round = 0
+            errors_round = []
 
             for acc in user_accs:
                 acc_name = acc.get("username", "حساب")
                 pub_client = await _ensure_user_client(chat_id, acc)
                 
                 if not pub_client:
+                    errors_round.append(f"الحساب ({acc_name}) غير متصل أو الجلسة منتهية")
                     print(f"[{chat_id}] ❌ تعذر الاتصال بـ {acc_name}")
                     continue
+
+                sf_path = _session_path(acc.get("session_file"))
+                await ensure_warmed(pub_client, sf_path)
 
                 print(f"[{chat_id}] 🔄 بدء النشر من الحساب: {acc_name}")
                 for target in user_supers:
@@ -506,18 +615,22 @@ async def publishing_loop(chat_id):
                     msg_to_send = random.choice(active_msgs)
                     
                     try:
-                        ident_str = str(identifier)
-                        if ident_str.startswith("-") or ident_str.lstrip("-").isdigit():
-                            target_param = int(ident_str)
-                        else:
-                            target_param = ident_str
-                        entity = await pub_client.get_entity(target_param)
+                        entity = await resolve_entity_for_client(pub_client, target)
                         await pub_client.send_message(entity, msg_to_send)
+                        sent_round += 1
                         print(f"[{chat_id}] ✅ ({acc_name}) نشر في: {identifier}")
                     except FloodWaitError as e:
-                        print(f"[{chat_id}] ⚠️ ({acc_name}) حظر مؤقت {e.seconds} ثانية.")
+                        msg_err = f"حظر مؤقت {e.seconds} ثانية"
+                        errors_round.append(msg_err)
+                        print(f"[{chat_id}] ⚠️ ({acc_name}) {msg_err}.")
                         await asyncio.sleep(e.seconds)
+                    except ChatWriteForbiddenError:
+                        msg_err = f"لا توجد صلاحية كتابة في: {identifier}"
+                        errors_round.append(msg_err)
+                        print(f"[{chat_id}] ❌ ({acc_name}) {msg_err}")
                     except Exception as e:
+                        msg_err = f"{identifier}: {e}"
+                        errors_round.append(msg_err)
                         print(f"[{chat_id}] ❌ ({acc_name}) فشل في {identifier}: {e}")
                     
                     delay = random.uniform(8, 15) if anti_ban else random.uniform(1.5, 3.5)
@@ -525,6 +638,20 @@ async def publishing_loop(chat_id):
 
                 delay_acc = random.uniform(15, 30) if anti_ban else random.uniform(2, 4)
                 await asyncio.sleep(delay_acc)
+
+            # ✅ إذا لم يتم إرسال أي رسالة، أخبر المستخدم بالسبب
+            if sent_round == 0 and errors_round:
+                now = time.time()
+                if now - last_notified > 60:
+                    last_notified = now
+                    reason = errors_round[0]
+                    try:
+                        await bot.send_message(
+                            int(chat_id),
+                            f"⚠️ لم يتم النشر في أي كروب!\nالسبب: {reason}\n\nتأكد أن الحساب عضو بالكروبات وأن الجلسة شغالة."
+                        )
+                    except Exception:
+                        pass
 
             timer_str = get_user_timer(chat_id)
             wait_time = parse_timer_seconds(timer_str)
@@ -536,6 +663,7 @@ async def publishing_loop(chat_id):
             break
         except Exception as e:
             print(f"[{chat_id}] ❌ خطأ في الحلقة: {e}")
+            traceback.print_exc()
             await asyncio.sleep(5)
 
 # =============== الإدارة والاشتراك الإجباري ===============
@@ -655,7 +783,7 @@ async def start_cmd(event):
             sf = acc.get("session_file")
             uname = acc.get("username")
             if sf:
-                asyncio.create_task(start_user_client_listener(chat_id, sf, uname))
+                asyncio.create_task(start_user_client_listener(chat_id, _session_path(sf), uname))
 
     await send_start_screen(event)
 
@@ -691,7 +819,6 @@ async def callback_handler(event):
 
     if data == "admin_noop": return
 
-    # ✅ خاصية إعادة إرسال الكود
     if data == "resend_code":
         if chat_id in user_clients and user_clients[chat_id].get("client"):
             uc = user_clients[chat_id]["client"]
@@ -1002,12 +1129,15 @@ async def callback_handler(event):
         db = load_db(DB_FILE)
         user_accs = db.get(chat_id, [])
         
-        to_remove_sfs = []
+        to_remove_paths = []
         for a in [acc for acc in user_accs if acc.get("username") == target]:
             sf = a.get("session_file")
-            to_remove_sfs.append(sf)
-            if sf and sf != "sessions":
-                try: os.remove(f"{sf}.session")
+            if sf:
+                sf_path = _session_path(sf)
+                to_remove_paths.append(sf_path)
+                try: os.remove(f"{sf_path}.session")
+                except Exception: pass
+                try: os.remove(f"{sf_path}.session-journal")
                 except Exception: pass
                 
         new_accs = [a for a in user_accs if a.get("username") != target]
@@ -1015,11 +1145,11 @@ async def callback_handler(event):
         save_db(db, DB_FILE)
 
         if chat_id in active_user_clients:
-            for sf in to_remove_sfs:
-                if sf in active_user_clients[chat_id]:
-                    try: await active_user_clients[chat_id][sf].disconnect()
+            for sf_path in to_remove_paths:
+                if sf_path in active_user_clients[chat_id]:
+                    try: await active_user_clients[chat_id][sf_path].disconnect()
                     except Exception: pass
-                    active_user_clients[chat_id].pop(sf, None)
+                    active_user_clients[chat_id].pop(sf_path, None)
 
         if not new_accs:
             await safe_edit(event, "لا تملك حسابات.", no_accounts_keyboard(chat_id))
@@ -1173,7 +1303,7 @@ async def message_handler(event):
         if not event.photo:
             return await event.respond("🖼️ أرسل صورة فقط.")
         try:
-            photo_path = await event.download_media(file=f"start_photo_{SUDO_ID}.jpg")
+            photo_path = await event.download_media(file=_full_path(f"start_photo_{SUDO_ID}.jpg"))
         except Exception as e:
             return await event.respond(f"❌ فشل تحميل الصورة: {e}")
         if not photo_path:
@@ -1305,9 +1435,10 @@ async def message_handler(event):
 
         await event.respond("جاري إرسال كود التحقق... 🧑‍🍳")
         session_file = _get_session_file(chat_id, phone)
+        session_path = _session_path(session_file)
 
         uc = TelegramClient(
-            session_file, API_ID, API_HASH,
+            session_path, API_ID, API_HASH,
             device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION,
             app_version=APP_VERSION, lang_code="ar", system_lang_code="ar-SA",
             connection=ConnectionTcpObfuscated
@@ -1446,10 +1577,21 @@ async def finalize_login(chat_id, tl_client, event):
         info = user_clients.get(chat_id, {})
         phone_num = info.get("phone", "")
         session_file = info.get("session_file") or _get_session_file(chat_id, phone_num)
+        session_file = os.path.basename(session_file)
+        session_path = _session_path(session_file)
+
+        # ✅ حفظ الجلسة إجبارياً على القرص قبل الفصل
+        try:
+            await tl_client.session.save()
+        except Exception:
+            pass
 
         db = load_db(DB_FILE)
         db.setdefault(chat_id, [])
-        db[chat_id] = [a for a in db[chat_id] if a.get("username") != display_username and a.get("session_file") != session_file]
+        db[chat_id] = [
+            a for a in db[chat_id]
+            if a.get("username") != display_username and _session_path(a.get("session_file")) != session_path
+        ]
         db[chat_id].append({
             "username": display_username,
             "session_file": session_file,
@@ -1459,12 +1601,13 @@ async def finalize_login(chat_id, tl_client, event):
 
         try: await tl_client.disconnect()
         except Exception: pass
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.5)
 
-        await start_user_client_listener(chat_id, session_file, display_username)
+        # ✅ تشغيل المراقبة باستخدام مسار الجلسة الثابت
+        await start_user_client_listener(chat_id, session_path, display_username)
 
-        if chat_id in active_user_clients and session_file in active_user_clients[chat_id]:
-            await event.respond(f"✅ تم تسجيل حساب ({display_username}) بنجاح\n📁 الجلسة محفوظة بأمان.", buttons=home_keyboard(chat_id))
+        if chat_id in active_user_clients and session_path in active_user_clients[chat_id]:
+            await event.respond(f"✅ تم تسجيل حساب ({display_username}) بنجاح\n📁 الجلسة محفوظة بأمان ولن تختفي بعد إعادة التشغيل.", buttons=home_keyboard(chat_id))
         else:
             await event.respond(f"⚠️ تم حفظ الحساب ({display_username}) لكن بدء المراقبة فشل.\nأرسل /start للمحاولة مجدداً.", buttons=home_keyboard(chat_id))
     except Exception as e:
@@ -1474,14 +1617,23 @@ async def finalize_login(chat_id, tl_client, event):
         user_clients.pop(chat_id, None)
 
 
+async def restore_all_saved_clients():
+    """✅ استرجاع كل الحسابات المسجلة تلقائياً عند إعادة تشغيل البوت"""
+    try:
+        db = load_db(DB_FILE, force=True)
+        for cid, accs in db.items():
+            if not isinstance(accs, list):
+                continue
+            for acc in accs:
+                sf = acc.get("session_file")
+                if sf:
+                    asyncio.create_task(
+                        start_user_client_listener(str(cid), _session_path(sf), acc.get("username"))
+                    )
+    except Exception as e:
+        print(f"restore_all_saved_clients error: {e}")
+
+
 async def main():
     print("Starting Bot...")
-    print(f"✅ API_ID = {API_ID}")
-    print(f"✅ API_HASH = {API_HASH[:8]}...")
-    print(f"✅ APP_VERSION = {APP_VERSION}")
-    await bot.start(bot_token=BOT_TOKEN)
-    print("Bot is Running...")
-    await bot.run_until_disconnected()
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    print(f"
