@@ -9,6 +9,7 @@ from contextvars import ContextVar
 # ---- Telethon فقط ----
 from telethon import TelegramClient, events, Button, utils as tl_utils
 from telethon.tl.functions.channels import CreateChannelRequest, InviteToChannelRequest
+from telethon.tl.functions.messages import ExportChatInviteRequest
 from telethon.errors import (
     SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError, FloodWaitError, 
     ApiIdInvalidError, ChatWriteForbiddenError, PeerIdInvalidError, ChannelPrivateError,
@@ -217,6 +218,19 @@ def post_status_keyboard(chat_id, show_stop=True):
 def no_accounts_keyboard(chat_id):
     return [[make_btn(chat_id, "إضافة حساب 🙋‍♂️", b"add_acc", "danger")], [make_btn(chat_id, "الرئيسية 🐥", b"go_home", "danger")]]
 
+def _build_group_link(identifier, is_private, link=None):
+    """✅ توليد رابط مباشر لفتح الكروب حتى لو كان خاص"""
+    if link:
+        return link
+    ident = str(identifier)
+    if not is_private and ident.startswith("@"):
+        return f"https://t.me/{ident[1:]}"
+    if ident.startswith("-100"):
+        return f"https://t.me/c/{ident[4:]}/1"
+    if ident.startswith("-") and ident.lstrip("-").isdigit():
+        return f"tg://openmessage?chat_id={ident}"
+    return None
+
 def build_groups_page(chat_id, page=0):
     groups = cached_groups.get(chat_id, [])
     start_idx = page * 10
@@ -230,12 +244,14 @@ def build_groups_page(chat_id, page=0):
         title = g["title"]
         identifier = g["identifier"]
         is_private = g.get("is_private", False)
+        link = _build_group_link(identifier, is_private, g.get("link"))
         
-        if is_private:
-            group_btn = make_btn(chat_id, f"{title} 🔒", b"private_info", "primary")
+        # ✅ زر اسم الكروب يفتح الكروب مباشرة
+        if link:
+            icon = "🔒" if is_private else "🐥"
+            group_btn = make_url_btn(chat_id, f"{title} {icon}", link, "primary")
         else:
-            clean_user = identifier.replace("@", "")
-            group_btn = make_url_btn(chat_id, f"{title} 🐥", f"https://t.me/{clean_user}", "primary")
+            group_btn = make_btn(chat_id, f"{title} 🔒", b"private_info", "primary")
             
         if identifier in added_identifiers:
             action_btn = make_btn(chat_id, "حذف 🐥", f"remove_sup_{idx}_{page}".encode(), "danger")
@@ -268,7 +284,6 @@ async def safe_edit(event, text, buttons=None):
 
 # =============== إدارة الحسابات (Telethon) ===============
 async def start_user_client_listener(chat_id, session_file, username):
-    """✅ مُعدّل: يستخدم session_file كمفتاح أساسي بدلاً من username"""
     if chat_id not in active_user_clients:
         active_user_clients[chat_id] = {}
         
@@ -378,7 +393,6 @@ async def start_user_client_listener(chat_id, session_file, username):
     return client_user
 
 async def _ensure_user_client(chat_id, acc):
-    """✅ مُعدّل: يستخدم session_file كمفتاح"""
     session_file = acc.get("session_file")
     username = acc.get("username")
     if not session_file: return None
@@ -404,19 +418,44 @@ async def fetch_and_cache_groups(chat_id):
         async for dialog in user_client.iter_dialogs(limit=150):
             entity = dialog.entity
             try:
-                is_group = getattr(entity, "megagroup", False) or getattr(entity, "gigagroup", False)
+                is_megagroup = bool(getattr(entity, "megagroup", False) or getattr(entity, "gigagroup", False))
                 is_chat = entity.__class__.__name__ == "Chat"
-                if not (is_group or is_chat): continue
+                if not (is_megagroup or is_chat): continue
                 username = getattr(entity, "username", None)
                 title = getattr(entity, "title", None) or "كروب"
                 if username:
-                    fetched_groups.append({"title": title, "identifier": f"@{username}", "is_private": False})
+                    fetched_groups.append({
+                        "title": title,
+                        "identifier": f"@{username}",
+                        "is_private": False,
+                        "link": f"https://t.me/{username}"
+                    })
                 else:
                     try:
                         peer_id = tl_utils.get_peer_id(entity)
                     except Exception:
                         peer_id = entity.id
-                    fetched_groups.append({"title": title, "identifier": str(peer_id), "is_private": True})
+                    
+                    # ✅ توليد رابط مباشر للكروب الخاص
+                    link = None
+                    if is_megagroup:
+                        # سوبر كروب/مجموعة خاصة: يفتح مباشرة داخل تليجرام
+                        link = f"https://t.me/c/{entity.id}/1"
+                    elif is_chat:
+                        # كروب عادي قديم: نحاول جلب رابط دعوة
+                        try:
+                            inv = await user_client(ExportChatInviteRequest(entity))
+                            if inv and getattr(inv, "link", None):
+                                link = inv.link
+                        except Exception:
+                            link = f"tg://openmessage?chat_id={peer_id}"
+
+                    fetched_groups.append({
+                        "title": title,
+                        "identifier": str(peer_id),
+                        "is_private": True,
+                        "link": link
+                    })
             except Exception:
                 continue
         cached_groups[chat_id] = fetched_groups
@@ -514,7 +553,6 @@ def is_force_sub_enabled():
     return bool(s.get("__force_sub_enabled__", False)) and bool(s.get("__force_sub_channels__", []))
 
 async def check_user_subscription(user_id):
-    """✅ مُعدّل: يستخدم get_participant بدلاً من get_permissions"""
     channels = get_force_sub_channels()
     if not channels or not is_force_sub_enabled(): return True
     for ch in channels:
@@ -964,7 +1002,6 @@ async def callback_handler(event):
         db = load_db(DB_FILE)
         user_accs = db.get(chat_id, [])
         
-        # ✅ جمع session_files قبل الحذف
         to_remove_sfs = []
         for a in [acc for acc in user_accs if acc.get("username") == target]:
             sf = a.get("session_file")
@@ -977,7 +1014,6 @@ async def callback_handler(event):
         db[chat_id] = new_accs
         save_db(db, DB_FILE)
 
-        # ✅ حذف العملاء من active_user_clients بمفتاح session_file
         if chat_id in active_user_clients:
             for sf in to_remove_sfs:
                 if sf in active_user_clients[chat_id]:
@@ -1007,7 +1043,7 @@ async def callback_handler(event):
                 if not fetched:
                     await event.respond("لم يتم العثور على مجموعات.", buttons=home_keyboard(chat_id))
                 else:
-                    await event.respond("😷 اختر المجموعة:", buttons=build_groups_page(chat_id, 0))
+                    await event.respond("😷 اختر المجموعة (اضغط على اسم الكروب لفتحه):", buttons=build_groups_page(chat_id, 0))
             except Exception:
                 pass
                 
@@ -1015,7 +1051,7 @@ async def callback_handler(event):
 
     elif data.startswith("page_"):
         pg = int(data.replace("page_", ""))
-        await safe_edit(event, "😷 اختر المجموعة:", build_groups_page(chat_id, pg))
+        await safe_edit(event, "😷 اختر المجموعة (اضغط على اسم الكروب لفتحه):", build_groups_page(chat_id, pg))
 
     elif data.startswith("save_sup_"):
         parts = data.replace("save_sup_", "").rsplit("_", 1)
@@ -1029,9 +1065,14 @@ async def callback_handler(event):
             sdb.setdefault(chat_id, [])
             added = {s.get("identifier") if isinstance(s, dict) else str(s) for s in sdb[chat_id]}
             if sg["identifier"] not in added:
-                sdb[chat_id].append({"title": sg["title"], "identifier": sg["identifier"], "is_private": sg.get("is_private", False)})
+                sdb[chat_id].append({
+                    "title": sg["title"],
+                    "identifier": sg["identifier"],
+                    "is_private": sg.get("is_private", False),
+                    "link": sg.get("link")
+                })
                 save_db(sdb, SUPERS_FILE)
-        await safe_edit(event, "😷 اختر المجموعة:", build_groups_page(chat_id, pg))
+        await safe_edit(event, "😷 اختر المجموعة (اضغط على اسم الكروب لفتحه):", build_groups_page(chat_id, pg))
 
     elif data.startswith("remove_sup_"):
         parts = data.replace("remove_sup_", "").rsplit("_", 1)
@@ -1044,7 +1085,7 @@ async def callback_handler(event):
             sdb = load_db(SUPERS_FILE)
             sdb[chat_id] = [s for s in sdb.get(chat_id, []) if (s.get("identifier") if isinstance(s, dict) else str(s)) != sg["identifier"]]
             save_db(sdb, SUPERS_FILE)
-        await safe_edit(event, "😷 اختر المجموعة:", build_groups_page(chat_id, pg))
+        await safe_edit(event, "😷 اختر المجموعة (اضغط على اسم الكروب لفتحه):", build_groups_page(chat_id, pg))
 
     elif data == "manual_add_super":
         user_states[chat_id] = {"step": "waiting_super"}
@@ -1055,21 +1096,26 @@ async def callback_handler(event):
         if not us:
             await safe_edit(event, "لا سوبرات.", home_keyboard(chat_id))
         else:
-            text = f"السوبرات ({len(us)}):"
+            text = f"السوبرات ({len(us)}):\n(اضغط على اسم الكروب لفتحه)"
             buttons = []
             for item in us:
                 if isinstance(item, dict):
                     title = item.get("title", "كروب")
                     ident = str(item.get("identifier", ""))
                     is_priv = item.get("is_private", ident.startswith("-"))
+                    saved_link = item.get("link")
                 else:
                     ident = str(item)
                     title = ident
                     is_priv = ident.startswith("-")
-                if is_priv or not ident.startswith("@"):
-                    gb = make_btn(chat_id, f"{title} 🔒", b"private_info", "primary")
+                    saved_link = None
+
+                link = _build_group_link(ident, is_priv, saved_link)
+                if link:
+                    icon = "🔒" if is_priv else "🐥"
+                    gb = make_url_btn(chat_id, f"{title} {icon}", link, "primary")
                 else:
-                    gb = make_url_btn(chat_id, f"{title} 🐥", f"https://t.me/{ident.replace('@', '')}", "primary")
+                    gb = make_btn(chat_id, f"{title} 🔒", b"private_info", "primary")
                 buttons.append([gb, make_btn(chat_id, "حذف 🧙‍♂️", f"del_super_{ident}".encode(), "primary")])
             buttons.append([make_btn(chat_id, "العودة 🐥", b"go_home", "danger")])
             await safe_edit(event, text, buttons)
@@ -1214,19 +1260,35 @@ async def message_handler(event):
         for item in lines:
             target = item
             is_priv = False
+            link = None
             if "t.me/" in target:
                 c = target.split("t.me/")[-1].replace("/", "")
                 if c.startswith("+") or c.startswith("joinchat"):
                     is_priv = True
                     target = c
+                    link = item if item.startswith("http") else f"https://t.me/{c}"
                 else:
                     target = f"@{c}"
-            elif not target.startswith("@") and not target.startswith("-"):
-                target = f"@{target}"
+                    link = f"https://t.me/{c}"
+            elif target.startswith("@"):
+                link = f"https://t.me/{target[1:]}"
+            elif target.startswith("-100"):
+                is_priv = True
+                link = f"https://t.me/c/{target[4:]}/1"
             elif target.startswith("-"):
                 is_priv = True
+                link = f"tg://openmessage?chat_id={target}"
+            elif not target.startswith("@"):
+                target = f"@{target}"
+                link = f"https://t.me/{target[1:]}"
+
             if target not in added_set:
-                sdb[chat_id].append({"title": target, "identifier": target, "is_private": is_priv})
+                sdb[chat_id].append({
+                    "title": target,
+                    "identifier": target,
+                    "is_private": is_priv,
+                    "link": link
+                })
                 added_set.add(target)
                 cnt += 1
         save_db(sdb, SUPERS_FILE)
@@ -1244,7 +1306,6 @@ async def message_handler(event):
         await event.respond("جاري إرسال كود التحقق... 🧑‍🍳")
         session_file = _get_session_file(chat_id, phone)
 
-        # ✅ استخدام الإصدار المحدّث
         uc = TelegramClient(
             session_file, API_ID, API_HASH,
             device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION,
@@ -1402,7 +1463,6 @@ async def finalize_login(chat_id, tl_client, event):
 
         await start_user_client_listener(chat_id, session_file, display_username)
 
-        # ✅ التحقق باستخدام session_file
         if chat_id in active_user_clients and session_file in active_user_clients[chat_id]:
             await event.respond(f"✅ تم تسجيل حساب ({display_username}) بنجاح\n📁 الجلسة محفوظة بأمان.", buttons=home_keyboard(chat_id))
         else:
