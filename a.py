@@ -24,7 +24,7 @@ from telethon.network import ConnectionTcpObfuscated
 
 logging.getLogger("telethon").setLevel(logging.ERROR)
 
-BOT_TOKEN = "9067615868:AAFXrhfo94cuRJPhdNIpWO1cR9idhyFQqKs"
+BOT_TOKEN = "8754968873:AAGqmr7_a1RB4fW3uij1Sm91z1kdAbvgymM"
 API_ID = 34001399
 API_HASH = "4c0b01550fcbe8a6c8ef766408c990be"
 
@@ -556,11 +556,18 @@ async def publishing_loop(chat_id):
                     ident = target.get("identifier") if isinstance(target, dict) else str(target)
                     msg = random.choice(msgs)
                     try:
-                        ent = await resolve_entity(cli, sp, target)
-                        await cli.send_message(ent, msg)
+                        ent = await asyncio.wait_for(resolve_entity(cli, sp, target), 90)
+                        await asyncio.wait_for(cli.send_message(ent, msg), 90)
                         sent += 1
                         peer_flood_counts.pop(sp, None)
                         print(f"[{chat_id}] ✅ ({acc_name}) نشر في: {ident}")
+                    except asyncio.TimeoutError:
+                        errs.append(f"انتهت المهلة في {ident}")
+                        print(f"[{chat_id}] ⌛ ({acc_name}) علّق الإرسال في {ident}، إعادة اتصال")
+                        try: await asyncio.wait_for(cli.disconnect(), 15)
+                        except Exception: pass
+                        stop_acc = True
+                        break
                     except SlowModeWaitError as e:
                         errs.append(f"وضع البطء في {ident}: {e.seconds} ثانية")
                         print(f"[{chat_id}] 🐢 ({acc_name}) وضع البطء في {ident}")
@@ -622,6 +629,7 @@ async def publishing_loop(chat_id):
                 await asyncio.sleep(wait)
 
         except asyncio.CancelledError:
+            print(f"[{chat_id}] 🛑 انلغت مهمة النشر (ضغط إيقاف)")
             break
         except Exception as e:
             print(f"[{chat_id}] ❌ خطأ بالحلقة: {e}")
