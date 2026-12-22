@@ -24,7 +24,7 @@ from telethon.network import ConnectionTcpObfuscated
 
 logging.getLogger("telethon").setLevel(logging.ERROR)
 
-BOT_TOKEN = "8754968873:AAGqmr7_a1RB4fW3uij1Sm91z1kdAbvgymM"
+BOT_TOKEN = "9067615868:AAFXrhfo94cuRJPhdNIpWO1cR9idhyFQqKs"
 API_ID = 34001399
 API_HASH = "4c0b01550fcbe8a6c8ef766408c990be"
 
