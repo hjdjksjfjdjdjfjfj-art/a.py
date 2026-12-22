@@ -18,12 +18,15 @@ from telethon.network import ConnectionTcpObfuscated
 
 logging.getLogger("telethon").setLevel(logging.ERROR)
 
-# ✅ التوكن الجديد الخاص بك
+# ✅ بيانات API الجديدة
 BOT_TOKEN = "8754968873:AAGqmr7_a1RB4fW3uij1Sm91z1kdAbvgymM"
+API_ID = 34001399
+API_HASH = "4c0b01550fcbe8a6c8ef766408c990be"
 
-# ✅ الـ API الجديد الذي أرسلته
-API_ID = 38324604
-API_HASH = "55e074c67f7f4236e41a6cdf2e3626d7"
+# إصدار التطبيق المستخدم لمحاكاة التطبيق الرسمي
+APP_VERSION = "10.14.5"
+DEVICE_MODEL = "Samsung SM-G998B"
+SYSTEM_VERSION = "SDK 33"
 
 SUDO_ID = 1920665874
 
@@ -265,10 +268,11 @@ async def safe_edit(event, text, buttons=None):
 
 # =============== إدارة الحسابات (Telethon) ===============
 async def start_user_client_listener(chat_id, session_file, username):
+    """✅ مُعدّل: يستخدم session_file كمفتاح أساسي بدلاً من username"""
     if chat_id not in active_user_clients:
         active_user_clients[chat_id] = {}
         
-    existing = active_user_clients[chat_id].get(username)
+    existing = active_user_clients[chat_id].get(session_file)
     if existing and existing.is_connected():
         return existing
     
@@ -278,8 +282,8 @@ async def start_user_client_listener(chat_id, session_file, username):
 
     client_user = TelegramClient(
         session_file, API_ID, API_HASH,
-        device_model="Samsung SM-G998B", system_version="SDK 33",
-        app_version="9.6.1", lang_code="ar", system_lang_code="ar-SA",
+        device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION,
+        app_version=APP_VERSION, lang_code="ar", system_lang_code="ar-SA",
         connection=ConnectionTcpObfuscated
     )
     try:
@@ -370,10 +374,11 @@ async def start_user_client_listener(chat_id, session_file, username):
         except Exception:
             pass
 
-    active_user_clients[chat_id][username] = client_user
+    active_user_clients[chat_id][session_file] = client_user
     return client_user
 
 async def _ensure_user_client(chat_id, acc):
+    """✅ مُعدّل: يستخدم session_file كمفتاح"""
     session_file = acc.get("session_file")
     username = acc.get("username")
     if not session_file: return None
@@ -381,7 +386,7 @@ async def _ensure_user_client(chat_id, acc):
     if chat_id not in active_user_clients:
         active_user_clients[chat_id] = {}
 
-    existing = active_user_clients[chat_id].get(username)
+    existing = active_user_clients[chat_id].get(session_file)
     if existing and existing.is_connected():
         return existing
     
@@ -509,11 +514,12 @@ def is_force_sub_enabled():
     return bool(s.get("__force_sub_enabled__", False)) and bool(s.get("__force_sub_channels__", []))
 
 async def check_user_subscription(user_id):
+    """✅ مُعدّل: يستخدم get_participant بدلاً من get_permissions"""
     channels = get_force_sub_channels()
     if not channels or not is_force_sub_enabled(): return True
     for ch in channels:
         try:
-            await bot.get_permissions(int(ch["id"]), int(user_id))
+            await bot.get_participant(int(ch["id"]), int(user_id))
         except Exception:
             return False
     return True
@@ -958,8 +964,11 @@ async def callback_handler(event):
         db = load_db(DB_FILE)
         user_accs = db.get(chat_id, [])
         
+        # ✅ جمع session_files قبل الحذف
+        to_remove_sfs = []
         for a in [acc for acc in user_accs if acc.get("username") == target]:
             sf = a.get("session_file")
+            to_remove_sfs.append(sf)
             if sf and sf != "sessions":
                 try: os.remove(f"{sf}.session")
                 except Exception: pass
@@ -968,10 +977,13 @@ async def callback_handler(event):
         db[chat_id] = new_accs
         save_db(db, DB_FILE)
 
-        if chat_id in active_user_clients and target in active_user_clients[chat_id]:
-            try: await active_user_clients[chat_id][target].disconnect()
-            except Exception: pass
-            active_user_clients[chat_id].pop(target, None)
+        # ✅ حذف العملاء من active_user_clients بمفتاح session_file
+        if chat_id in active_user_clients:
+            for sf in to_remove_sfs:
+                if sf in active_user_clients[chat_id]:
+                    try: await active_user_clients[chat_id][sf].disconnect()
+                    except Exception: pass
+                    active_user_clients[chat_id].pop(sf, None)
 
         if not new_accs:
             await safe_edit(event, "لا تملك حسابات.", no_accounts_keyboard(chat_id))
@@ -1232,10 +1244,11 @@ async def message_handler(event):
         await event.respond("جاري إرسال كود التحقق... 🧑‍🍳")
         session_file = _get_session_file(chat_id, phone)
 
+        # ✅ استخدام الإصدار المحدّث
         uc = TelegramClient(
             session_file, API_ID, API_HASH,
-            device_model="Samsung SM-G998B", system_version="SDK 33",
-            app_version="9.6.1", lang_code="ar", system_lang_code="ar-SA",
+            device_model=DEVICE_MODEL, system_version=SYSTEM_VERSION,
+            app_version=APP_VERSION, lang_code="ar", system_lang_code="ar-SA",
             connection=ConnectionTcpObfuscated
         )
         try:
@@ -1248,7 +1261,6 @@ async def message_handler(event):
             user_clients[chat_id] = {"client": uc, "phone": phone, "phone_code_hash": sent.phone_code_hash, "session_file": session_file}
             user_states[chat_id] = {"step": "waiting_code"}
             
-            # ✅ رسالة الكود وزر لم يصلني الكود حسب طلبك
             code_msg = "تم إرسال كود التحقق. يرجى إدخاله الآن\nبهذا الشكل ( 5 4 3 2 1 ) فقط"
             resend_btn = [[Button.inline("لم يصلني الكود 🚁", data=b"resend_code")]]
             
@@ -1270,7 +1282,6 @@ async def message_handler(event):
             user_states.pop(chat_id, None)
 
     elif state == "waiting_code":
-        # تنظيف النص من المسافات ليقبل ( 5 4 3 2 1 ) أو 54321
         code = re.sub(r'\D', '', event.raw_text)
         
         if not code:
@@ -1391,7 +1402,8 @@ async def finalize_login(chat_id, tl_client, event):
 
         await start_user_client_listener(chat_id, session_file, display_username)
 
-        if chat_id in active_user_clients and display_username in active_user_clients[chat_id]:
+        # ✅ التحقق باستخدام session_file
+        if chat_id in active_user_clients and session_file in active_user_clients[chat_id]:
             await event.respond(f"✅ تم تسجيل حساب ({display_username}) بنجاح\n📁 الجلسة محفوظة بأمان.", buttons=home_keyboard(chat_id))
         else:
             await event.respond(f"⚠️ تم حفظ الحساب ({display_username}) لكن بدء المراقبة فشل.\nأرسل /start للمحاولة مجدداً.", buttons=home_keyboard(chat_id))
@@ -1404,6 +1416,9 @@ async def finalize_login(chat_id, tl_client, event):
 
 async def main():
     print("Starting Bot...")
+    print(f"✅ API_ID = {API_ID}")
+    print(f"✅ API_HASH = {API_HASH[:8]}...")
+    print(f"✅ APP_VERSION = {APP_VERSION}")
     await bot.start(bot_token=BOT_TOKEN)
     print("Bot is Running...")
     await bot.run_until_disconnected()
